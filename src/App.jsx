@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from "react";
+import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
 
 /* ---------------------------------------------------------
    Whitespace parser: turns Space/Tab/LF into instructions
@@ -382,451 +382,934 @@ function encodeWhitespaceChar(ch) {
   return encodeWhitespaceNumber(code);
 }
 
-/* ---------------------------------------------------------
-   Simple C / JS debug runners (demo subset)
---------------------------------------------------------- */
+/* =====================================================================
+   Mini language core: shared tokenizer + recursive-descent parser +
+   tree-walking interpreter for a C subset and a JS subset.
+   Supports: variable decls, assignment (incl. += -= *= /= %=), ++/--,
+   if/else, while, for, blocks, return/break/continue, printf / console.log,
+   arithmetic, comparison, logical &&/||/!, parentheses.
+===================================================================== */
 
-function evaluateExpression(expr, env) {
-  const normalized = expr.trim().replace(/\s+/g, " ");
-  if (/^".*"$/.test(normalized)) return normalized.slice(1, -1);
-  if (/^'.*'$/.test(normalized)) return normalized.slice(1, -1);
-  if (/^-?\d+$/.test(normalized)) return Number(normalized);
-  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) return env[normalized] ?? 0;
-  const safeExpr = normalized.replace(/([A-Za-z_][A-Za-z0-9_]*)/g, (match) => {
-    return env[match] !== undefined ? JSON.stringify(env[match]) : "undefined";
-  });
+const C_TYPE_KEYWORDS = new Set(["int", "float", "double", "char", "bool", "long", "short", "unsigned", "void"]);
+const KEYWORDS = new Set([
+  "if", "else", "for", "while", "return", "break", "continue", "true", "false",
+  "let", "const", "var", "function",
+  ...C_TYPE_KEYWORDS,
+]);
+
+function escapeChar(ch) {
+  switch (ch) {
+    case "n": return "\n";
+    case "t": return "\t";
+    case "\\": return "\\";
+    case '"': return '"';
+    case "'": return "'";
+    case "0": return "\0";
+    default: return ch;
+  }
+}
+
+class CompileError extends Error {
+  constructor(message, line, code, suggestion, column) {
+    super(message);
+    this.line = line;
+    this.code = code || "";
+    this.suggestion = suggestion || "";
+    this.column = column || null;
+  }
+}
+
+class RunError extends Error {
+  constructor(message, line, suggestion) {
+    super(message);
+    this.line = line;
+    this.suggestion = suggestion || "";
+  }
+}
+
+class BreakSignal {}
+class ContinueSignal {}
+class ReturnSignal { constructor(value) { this.value = value; } }
+
+/* --------------------------- Tokenizer --------------------------- */
+
+function tokenize(source) {
+  const tokens = [];
+  const directives = [];
+  let i = 0;
+  let line = 1;
+  let lineStart = 0;
+  const n = source.length;
+  let curCol = 1;
+  const push = (type, value) => tokens.push({ type, value, line, column: curCol });
+
+  while (i < n) {
+    const c = source[i];
+    if (c === "\n") { line++; i++; lineStart = i; continue; }
+    if (/\s/.test(c)) { i++; continue; }
+
+    if (c === "/" && source[i + 1] === "/") { while (i < n && source[i] !== "\n") i++; continue; }
+    if (c === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) { if (source[i] === "\n") { line++; lineStart = i + 1; } i++; }
+      i += 2;
+      continue;
+    }
+    // C preprocessor directives (#include, #define, ...) — not implemented, just skipped
+    if (c === "#") {
+      let j = i;
+      while (j < n && source[j] !== "\n") j++;
+      directives.push({ line, text: source.slice(i, j).trim() });
+      i = j;
+      continue;
+    }
+    curCol = i - lineStart + 1;
+
+    if (c === '"' || c === "'") {
+      const quote = c;
+      let j = i + 1;
+      let str = "";
+      const startLine = line;
+      const startCol = curCol;
+      while (j < n && source[j] !== quote) {
+        if (source[j] === "\\" && j + 1 < n) { str += escapeChar(source[j + 1]); j += 2; }
+        else { if (source[j] === "\n") { line++; lineStart = j + 1; } str += source[j]; j++; }
+      }
+      if (j >= n) throw new CompileError("文字列リテラルが閉じられていません", startLine, "", "対応する引用符を追加してください", startCol);
+      push("str", str);
+      i = j + 1;
+      continue;
+    }
+
+    if (/[0-9]/.test(c) || (c === "." && /[0-9]/.test(source[i + 1] || ""))) {
+      let j = i;
+      let numStr = "";
+      while (j < n && /[0-9.]/.test(source[j])) { numStr += source[j]; j++; }
+      push("num", parseFloat(numStr));
+      i = j;
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i;
+      let idStr = "";
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) { idStr += source[j]; j++; }
+      push(KEYWORDS.has(idStr) ? "keyword" : "ident", idStr);
+      i = j;
+      continue;
+    }
+
+    const three = source.slice(i, i + 3);
+    if (three === "===" || three === "!==") { push("punct", three === "===" ? "==" : "!="); i += 3; continue; }
+    const two = source.slice(i, i + 2);
+    if (["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "++", "--"].includes(two)) {
+      push("punct", two); i += 2; continue;
+    }
+    if ("+-*/%<>=!(){}[];,.".includes(c)) { push("punct", c); i++; continue; }
+
+    throw new CompileError(`不明な文字です: '${c}'`, line, "", "使用できない記号が含まれています", curCol);
+  }
+  push("eof", null);
+  return { tokens, directives };
+}
+
+/* --------------------------- Parser --------------------------- */
+
+function isTypeKeyword(t) { return t.type === "keyword" && C_TYPE_KEYWORDS.has(t.value); }
+
+function parseProgram(tokens, lines, dialect) {
+  let pos = 0;
+  const peek = (o = 0) => tokens[pos + o];
+  const at = (type, value) => { const t = peek(); return t.type === type && (value === undefined || t.value === value); };
+  const atKeyword = (kw) => at("keyword", kw);
+  const atPunct = (p) => at("punct", p);
+  const advance = () => tokens[pos++];
+  const curLine = () => peek().line;
+  const curCol = () => peek().column || 1;
+  const lineText = (ln) => lines[ln - 1] || "";
+  const describeToken = (t) => {
+    if (t.type === "eof") return "入力の終わり(そこでコードが尽きています)";
+    if (t.value !== undefined && t.value !== null) return `'${t.value}'`;
+    return t.type;
+  };
+  const throwHere = (message, suggestion) => {
+    const ln = curLine();
+    const col = curCol();
+    const finalSuggestion = suggestion || `実際には ${describeToken(peek())} が見つかりました。この付近の記述を確認してください。`;
+    throw new CompileError(message, ln, lineText(ln), finalSuggestion, col);
+  };
+  const expectPunct = (p, msg) => {
+    if (!atPunct(p)) {
+      throwHere(
+        msg || `'${p}' が必要です`,
+        `ここには '${p}' が必要ですが、実際には ${describeToken(peek())} が見つかりました。`
+      );
+    }
+    return advance();
+  };
+  const consumeSemi = () => { if (atPunct(";")) advance(); };
+
+  function parseArrayInitializerBraces() {
+    expectPunct("{", "配列の初期化子は '{' で始める必要があります");
+    const elements = [];
+    if (!atPunct("}")) {
+      elements.push(parseAssignExpr());
+      while (atPunct(",")) { advance(); if (atPunct("}")) break; elements.push(parseAssignExpr()); }
+    }
+    expectPunct("}", "配列の初期化子を閉じる '}' が必要です");
+    return elements;
+  }
+
+  function parseVarDecl(consumeSemicolon = true) {
+    const startLine = curLine();
+    let kind = "";
+    if (dialect === "js") {
+      kind = advance().value;
+    } else {
+      while (isTypeKeyword(peek())) kind += (kind ? " " : "") + advance().value;
+      if (!kind) throwHere("型名が必要です", "int, float, double, char, bool などを指定してください");
+    }
+    const declarations = [];
+    do {
+      if (peek().type !== "ident") throwHere("変数名が必要です", "正しい識別子を指定してください");
+      const name = advance().value;
+      let init = null;
+      let isArray = false;
+      let sizeExpr = null;
+      let initList = null;
+      if (dialect === "c" && atPunct("[")) {
+        isArray = true;
+        advance();
+        if (!atPunct("]")) sizeExpr = parseAssignExpr();
+        expectPunct("]", "配列の宣言を閉じる ']' が必要です");
+      }
+      if (atPunct("=")) {
+        advance();
+        if (isArray) initList = parseArrayInitializerBraces();
+        else init = parseAssignExpr();
+      }
+      declarations.push({ name, init, isArray, sizeExpr, initList });
+    } while (atPunct(",") && advance());
+    if (consumeSemicolon) {
+      if (!atPunct(";")) throwHere("文の終わりに ';' が必要です", "各文の末尾にセミコロンを付けてください");
+      advance();
+    }
+    return { type: "VarDecl", kind, declarations, line: startLine };
+  }
+
+  function parseBlock() {
+    expectPunct("{", "ブロックの開始 '{' が必要です");
+    const body = [];
+    while (!atPunct("}") && !at("eof")) body.push(parseStatement());
+    expectPunct("}", "ブロックを閉じる '}' が必要です(開き括弧と数が合っていません)");
+    return { type: "Block", body };
+  }
+
+  function parseIf() {
+    const ln = curLine();
+    advance();
+    expectPunct("(", "if の条件式は '(' で始める必要があります");
+    const test = parseExpression();
+    expectPunct(")", "if の条件式を閉じる ')' が必要です");
+    const consequent = parseStatement();
+    let alternate = null;
+    if (atKeyword("else")) { advance(); alternate = parseStatement(); }
+    return { type: "If", test, consequent, alternate, line: ln };
+  }
+
+  function parseWhile() {
+    const ln = curLine();
+    advance();
+    expectPunct("(", "while の条件式は '(' で始める必要があります");
+    const test = parseExpression();
+    expectPunct(")", "while の条件式を閉じる ')' が必要です");
+    const body = parseStatement();
+    return { type: "While", test, body, line: ln };
+  }
+
+  function parseFor() {
+    const ln = curLine();
+    advance();
+    expectPunct("(", "for の後には '(' が必要です");
+    let init = null;
+    if (!atPunct(";")) {
+      if ((dialect === "js" && (atKeyword("let") || atKeyword("const") || atKeyword("var"))) ||
+          (dialect === "c" && isTypeKeyword(peek()))) {
+        init = parseVarDecl(false);
+      } else {
+        init = { type: "ExpressionStatement", expression: parseExpression() };
+      }
+    }
+    expectPunct(";", "for の初期化式の後に ';' が必要です");
+    let test = null;
+    if (!atPunct(";")) test = parseExpression();
+    expectPunct(";", "for の条件式の後に ';' が必要です");
+    let update = null;
+    if (!atPunct(")")) update = parseExpression();
+    expectPunct(")", "for の更新式の後に ')' が必要です");
+    const body = parseStatement();
+    return { type: "For", init, test, update, body, line: ln };
+  }
+
+  function parseReturn() {
+    const ln = curLine();
+    advance();
+    let argument = null;
+    if (!atPunct(";") && !atPunct("}")) argument = parseExpression();
+    consumeSemi();
+    return { type: "Return", argument, line: ln };
+  }
+
+  function parseStatement() {
+    if (atPunct("{")) return parseBlock();
+    if (atKeyword("if")) return parseIf();
+    if (atKeyword("while")) return parseWhile();
+    if (atKeyword("for")) return parseFor();
+    if (atKeyword("return")) return parseReturn();
+    if (atKeyword("break")) { const ln = curLine(); advance(); consumeSemi(); return { type: "Break", line: ln }; }
+    if (atKeyword("continue")) { const ln = curLine(); advance(); consumeSemi(); return { type: "Continue", line: ln }; }
+    if (dialect === "js" && (atKeyword("let") || atKeyword("const") || atKeyword("var"))) return parseVarDecl();
+    if (dialect === "c" && isTypeKeyword(peek())) return parseVarDecl();
+    if (atPunct(";")) { advance(); return { type: "Empty" }; }
+    const ln = curLine();
+    const expr = parseExpression();
+    if (!atPunct(";")) throwHere("文の終わりに ';' が必要です", "各文の末尾にセミコロンを付けてください");
+    advance();
+    return { type: "ExpressionStatement", expression: expr, line: ln };
+  }
+
+  function parseCallArgs(callee, line) {
+    advance(); // (
+    const args = [];
+    if (!atPunct(")")) {
+      args.push(parseAssignExpr());
+      while (atPunct(",")) { advance(); args.push(parseAssignExpr()); }
+    }
+    expectPunct(")", "関数呼び出しを閉じる ')' が必要です");
+    return { type: "Call", callee, arguments: args, line };
+  }
+
+  function parsePrimary() {
+    const t = peek();
+    if (t.type === "num") { advance(); return { type: "NumericLiteral", value: t.value, line: t.line }; }
+    if (t.type === "str") { advance(); return { type: "StringLiteral", value: t.value, line: t.line }; }
+    if (t.type === "keyword" && t.value === "true") { advance(); return { type: "BooleanLiteral", value: true, line: t.line }; }
+    if (t.type === "keyword" && t.value === "false") { advance(); return { type: "BooleanLiteral", value: false, line: t.line }; }
+    if (atPunct("(")) { advance(); const e = parseExpression(); expectPunct(")", "対応する ')' がありません"); return e; }
+    if (dialect === "js" && atPunct("[")) {
+      advance();
+      const elements = [];
+      if (!atPunct("]")) {
+        elements.push(parseAssignExpr());
+        while (atPunct(",")) { advance(); if (atPunct("]")) break; elements.push(parseAssignExpr()); }
+      }
+      expectPunct("]", "配列リテラルを閉じる ']' が必要です");
+      return { type: "ArrayLiteral", elements, line: t.line };
+    }
+    if (t.type === "ident") {
+      advance();
+      let node = { type: "Identifier", name: t.value, line: t.line };
+      while (atPunct("[")) {
+        advance();
+        const indexExpr = parseExpression();
+        expectPunct("]", "配列の添字を閉じる ']' が必要です");
+        node = { type: "Index", object: node, index: indexExpr, line: t.line };
+      }
+      if (atPunct(".")) {
+        let object = node;
+        while (atPunct(".")) {
+          advance();
+          if (peek().type !== "ident") throwHere("プロパティ名が必要です");
+          const prop = advance().value;
+          object = { type: "Member", object, property: prop, line: t.line };
+        }
+        if (atPunct("(")) return parseCallArgs(object, t.line);
+        return object;
+      }
+      if (atPunct("(")) return parseCallArgs(node, t.line);
+      return node;
+    }
+    throwHere(`予期しないトークンです: ${t.value ?? t.type}`, "式の記述を確認してください(演算子や括弧の対応など)");
+  }
+
+  function parsePostfix() {
+    let expr = parsePrimary();
+    if (atPunct("++") || atPunct("--")) {
+      const op = advance().value;
+      expr = { type: "Update", operator: op, argument: expr, prefix: false, line: expr.line };
+    }
+    return expr;
+  }
+
+  function parseUnary() {
+    if (atPunct("!") || atPunct("-") || atPunct("+")) {
+      const ln = curLine();
+      const op = advance().value;
+      const argument = parseUnary();
+      return { type: "Unary", operator: op, argument, line: ln };
+    }
+    if (atPunct("++") || atPunct("--")) {
+      const ln = curLine();
+      const op = advance().value;
+      const argument = parseUnary();
+      return { type: "Update", operator: op, argument, prefix: true, line: ln };
+    }
+    return parsePostfix();
+  }
+
+  function parseMultiplicative() {
+    let left = parseUnary();
+    while (atPunct("*") || atPunct("/") || atPunct("%")) {
+      const op = advance().value;
+      const right = parseUnary();
+      left = { type: "Binary", operator: op, left, right, line: left.line };
+    }
+    return left;
+  }
+  function parseAdditive() {
+    let left = parseMultiplicative();
+    while (atPunct("+") || atPunct("-")) {
+      const op = advance().value;
+      const right = parseMultiplicative();
+      left = { type: "Binary", operator: op, left, right, line: left.line };
+    }
+    return left;
+  }
+  function parseRelational() {
+    let left = parseAdditive();
+    while (atPunct("<") || atPunct(">") || atPunct("<=") || atPunct(">=")) {
+      const op = advance().value;
+      const right = parseAdditive();
+      left = { type: "Binary", operator: op, left, right, line: left.line };
+    }
+    return left;
+  }
+  function parseEquality() {
+    let left = parseRelational();
+    while (atPunct("==") || atPunct("!=")) {
+      const op = advance().value;
+      const right = parseRelational();
+      left = { type: "Binary", operator: op, left, right, line: left.line };
+    }
+    return left;
+  }
+  function parseLogicalAnd() {
+    let left = parseEquality();
+    while (atPunct("&&")) { advance(); const right = parseEquality(); left = { type: "Logical", operator: "&&", left, right, line: left.line }; }
+    return left;
+  }
+  function parseLogicalOr() {
+    let left = parseLogicalAnd();
+    while (atPunct("||")) { advance(); const right = parseLogicalAnd(); left = { type: "Logical", operator: "||", left, right, line: left.line }; }
+    return left;
+  }
+  function parseAssignExpr() {
+    const left = parseLogicalOr();
+    if (atPunct("=") || atPunct("+=") || atPunct("-=") || atPunct("*=") || atPunct("/=") || atPunct("%=")) {
+      const op = advance().value;
+      if (left.type !== "Identifier" && left.type !== "Index") throwHere("代入の左辺には変数または配列要素を指定してください", "リテラルや式には代入できません");
+      const right = parseAssignExpr();
+      return { type: "Assignment", operator: op, left, right, line: left.line };
+    }
+    return left;
+  }
+  function parseExpression() { return parseAssignExpr(); }
+
+  function parseParamList() {
+    const params = [];
+    if (!atPunct(")")) {
+      do {
+        let ptype = "";
+        if (dialect === "c") {
+          while (isTypeKeyword(peek())) ptype += (ptype ? " " : "") + advance().value;
+          if (ptype === "void" && atPunct(")")) break;
+        }
+        if (peek().type !== "ident") throwHere("引数名が必要です", "関数の引数には識別子を指定してください");
+        const pname = advance().value;
+        let isArray = false;
+        if (atPunct("[")) {
+          isArray = true;
+          advance();
+          if (!atPunct("]")) parseAssignExpr();
+          expectPunct("]", "配列引数を閉じる ']' が必要です");
+        }
+        params.push({ name: pname, isArray });
+      } while (atPunct(",") && advance());
+    }
+    return params;
+  }
+
+  function parseFunctionDeclJS() {
+    const ln = curLine();
+    advance(); // 'function'
+    if (peek().type !== "ident") throwHere("関数名が必要です", "function の後に関数名を書いてください");
+    const name = advance().value;
+    expectPunct("(", "関数の引数リストは '(' で始める必要があります");
+    const params = parseParamList();
+    expectPunct(")", "引数リストを閉じる ')' が必要です");
+    const body = parseBlock();
+    return { type: "FunctionDecl", name, params, body, line: ln };
+  }
+
+  const functions = new Map();
+  const body = [];
+  while (!at("eof")) {
+    if (dialect === "js" && atKeyword("function")) {
+      const fn = parseFunctionDeclJS();
+      functions.set(fn.name, fn);
+      continue;
+    }
+    if (dialect === "c" && isTypeKeyword(peek())) {
+      const save = pos;
+      let kind = "";
+      while (isTypeKeyword(peek())) kind += (kind ? " " : "") + advance().value;
+      if (peek().type === "ident") {
+        const nameTok = peek();
+        const name = advance().value;
+        if (atPunct("(")) {
+          advance();
+          const params = parseParamList();
+          expectPunct(")", "引数リストを閉じる ')' が必要です");
+          if (atPunct("{")) {
+            const fnBody = parseBlock();
+            functions.set(name, { type: "FunctionDecl", name, params, body: fnBody, line: nameTok.line });
+            continue;
+          }
+          // function prototype declaration (e.g. `int sum(int arr[], int n);`) — not needed at runtime
+          consumeSemi();
+          continue;
+        }
+      }
+      pos = save;
+      body.push(parseStatement());
+      continue;
+    }
+    body.push(parseStatement());
+  }
+  return { type: "Program", functions, body };
+}
+
+/* --------------------------- Interpreter --------------------------- */
+
+function createScope(parent) { return { vars: new Map(), parent }; }
+function scopeHas(scope, name) { let s = scope; while (s) { if (s.vars.has(name)) return true; s = s.parent; } return false; }
+function scopeGet(scope, name) { let s = scope; while (s) { if (s.vars.has(name)) return s.vars.get(name); s = s.parent; } return undefined; }
+function scopeSet(scope, name, value) { let s = scope; while (s) { if (s.vars.has(name)) { s.vars.set(name, value); return; } s = s.parent; } }
+function scopeDeclare(scope, name, value) { scope.vars.set(name, value); }
+
+function truthy(v) { return !!v; }
+function formatVal(v) {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (v === undefined) return "undefined";
+  if (Array.isArray(v)) return `[${v.map(formatVal).join(", ")}]`;
+  return String(v);
+}
+
+function calleeName(node) {
+  if (node.type === "Identifier") return node.name;
+  if (node.type === "Member") return `${calleeName(node.object)}.${node.property}`;
+  return "?";
+}
+
+function applyBinary(op, l, r, dialect, line) {
+  switch (op) {
+    case "+": return (typeof l === "string" || typeof r === "string") ? String(l) + String(r) : l + r;
+    case "-": return l - r;
+    case "*": return l * r;
+    case "/":
+      if (r === 0) throw new RunError("0で割ろうとしました", line);
+      if (dialect === "c" && Number.isInteger(l) && Number.isInteger(r)) return Math.trunc(l / r);
+      return l / r;
+    case "%":
+      if (r === 0) throw new RunError("0で剰余を取ろうとしました", line);
+      return l % r;
+    case "<": return l < r;
+    case ">": return l > r;
+    case "<=": return l <= r;
+    case ">=": return l >= r;
+    case "==": return l === r;
+    case "!=": return l !== r;
+    default: throw new RunError(`不明な演算子です: ${op}`, line);
+  }
+}
+
+function evalExpr(node, scope, ctx) {
+  switch (node.type) {
+    case "NumericLiteral": return node.value;
+    case "StringLiteral": return node.value;
+    case "BooleanLiteral": return node.value;
+    case "ArrayLiteral": return node.elements.map((el) => evalExpr(el, scope, ctx));
+    case "Identifier":
+      if (!scopeHas(scope, node.name)) throw new RunError(`未定義の変数 '${node.name}' を使用しています`, node.line, "先に変数を宣言してください");
+      return scopeGet(scope, node.name);
+    case "Index": {
+      const obj = evalExpr(node.object, scope, ctx);
+      if (!Array.isArray(obj)) throw new RunError("配列ではない値に添字 [] でアクセスしようとしています", node.line, "配列型の変数にのみ [] でアクセスできます");
+      const idx = evalExpr(node.index, scope, ctx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= obj.length) {
+        throw new RunError(`配列の範囲外アクセスです (添字=${idx}, 配列の長さ=${obj.length})`, node.line, "添字が 0 以上、配列の長さ未満になっているか確認してください");
+      }
+      return obj[idx];
+    }
+    case "Member": {
+      const obj = evalExpr(node.object, scope, ctx);
+      if (node.property === "length" && (Array.isArray(obj) || typeof obj === "string")) return obj.length;
+      throw new RunError(`サポートされていないプロパティアクセスです: .${node.property}`, node.line, "配列・文字列の .length のみ対応しています");
+    }
+    case "Assignment": {
+      const rightVal = evalExpr(node.right, scope, ctx);
+      if (node.left.type === "Identifier") {
+        const name = node.left.name;
+        if (!scopeHas(scope, name)) throw new RunError(`未定義の変数 '${name}' に代入しようとしています`, node.line, `先に '${name}' を宣言してください`);
+        const newVal = node.operator === "=" ? rightVal : applyBinary(node.operator[0], scopeGet(scope, name), rightVal, ctx.dialect, node.line);
+        scopeSet(scope, name, newVal);
+        ctx.trace.push({ line: node.line, action: "代入", detail: `${name} = ${formatVal(newVal)}` });
+        return newVal;
+      }
+      if (node.left.type === "Index") {
+        const arr = evalExpr(node.left.object, scope, ctx);
+        if (!Array.isArray(arr)) throw new RunError("配列ではない値に添字で代入しようとしています", node.line, "配列型の変数にのみ [] で代入できます");
+        const idx = evalExpr(node.left.index, scope, ctx);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= arr.length) {
+          throw new RunError(`配列の範囲外アクセスです (添字=${idx}, 配列の長さ=${arr.length})`, node.line, "添字が 0 以上、配列の長さ未満になっているか確認してください");
+        }
+        const newVal = node.operator === "=" ? rightVal : applyBinary(node.operator[0], arr[idx], rightVal, ctx.dialect, node.line);
+        arr[idx] = newVal;
+        ctx.trace.push({ line: node.line, action: "配列要素へ代入", detail: `[${idx}] = ${formatVal(newVal)}` });
+        return newVal;
+      }
+      throw new RunError("代入できない式です", node.line);
+    }
+    case "Update": {
+      if (node.argument.type === "Identifier") {
+        const name = node.argument.name;
+        if (!scopeHas(scope, name)) throw new RunError(`未定義の変数 '${name}' を使用しています`, node.line);
+        const cur = scopeGet(scope, name);
+        const newVal = node.operator === "++" ? cur + 1 : cur - 1;
+        scopeSet(scope, name, newVal);
+        ctx.trace.push({ line: node.line, action: node.prefix ? "前置更新" : "後置更新", detail: `${name} = ${formatVal(newVal)}` });
+        return node.prefix ? newVal : cur;
+      }
+      if (node.argument.type === "Index") {
+        const arr = evalExpr(node.argument.object, scope, ctx);
+        if (!Array.isArray(arr)) throw new RunError("配列ではない値を更新しようとしています", node.line);
+        const idx = evalExpr(node.argument.index, scope, ctx);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= arr.length) throw new RunError(`配列の範囲外アクセスです (添字=${idx}, 配列の長さ=${arr.length})`, node.line);
+        const cur = arr[idx];
+        const newVal = node.operator === "++" ? cur + 1 : cur - 1;
+        arr[idx] = newVal;
+        ctx.trace.push({ line: node.line, action: node.prefix ? "前置更新" : "後置更新", detail: `[${idx}] = ${formatVal(newVal)}` });
+        return node.prefix ? newVal : cur;
+      }
+      throw new RunError("更新できない式です", node.line);
+    }
+    case "Unary": {
+      const val = evalExpr(node.argument, scope, ctx);
+      if (node.operator === "!") return !truthy(val);
+      if (node.operator === "-") return -val;
+      return +val;
+    }
+    case "Binary": {
+      const l = evalExpr(node.left, scope, ctx);
+      const r = evalExpr(node.right, scope, ctx);
+      return applyBinary(node.operator, l, r, ctx.dialect, node.line);
+    }
+    case "Logical": {
+      const l = evalExpr(node.left, scope, ctx);
+      if (node.operator === "&&") return truthy(l) ? evalExpr(node.right, scope, ctx) : l;
+      return truthy(l) ? l : evalExpr(node.right, scope, ctx);
+    }
+    case "Call": return evalCall(node, scope, ctx);
+    default: throw new RunError(`未対応の式です: ${node.type}`, node.line);
+  }
+}
+
+function callUserFunction(name, args, node, ctx) {
+  const fn = ctx.functions.get(name);
+  if (args.length !== fn.params.length) {
+    throw new RunError(
+      `関数 '${name}' の引数の数が一致しません (定義: ${fn.params.length}個, 呼び出し: ${args.length}個)`,
+      node.line,
+      "関数定義の引数リストと呼び出し時の引数の数を合わせてください"
+    );
+  }
+  ctx.callDepth = (ctx.callDepth || 0) + 1;
+  if (ctx.callDepth > ctx.maxCallDepth) {
+    ctx.callDepth--;
+    throw new RunError(`関数 '${name}' の呼び出しが深くなりすぎました`, node.line, "再帰呼び出しの終了条件を確認してください(無限再帰の可能性があります)");
+  }
+  const fnScope = createScope(ctx.rootScope);
+  fn.params.forEach((p, idx) => scopeDeclare(fnScope, p.name, args[idx]));
+  ctx.trace.push({ line: node.line, action: "関数呼び出し", detail: `${name}(${args.map(formatVal).join(", ")})` });
+  let result;
   try {
-    return Function(`"use strict"; return (${safeExpr})`)();
+    execStmt(fn.body, fnScope, ctx);
+    result = undefined;
   } catch (e) {
-    return NaN;
+    if (e instanceof ReturnSignal) {
+      result = e.value;
+    } else {
+      ctx.callDepth--;
+      throw e;
+    }
   }
+  ctx.callDepth--;
+  ctx.trace.push({ line: node.line, action: "関数から復帰", detail: `${name} → ${formatVal(result)}` });
+  return result;
 }
 
-function compileC(source) {
-  const env = {};
-  const trace = [];
-  const errors = [];
-  const lines = source.split(/\r?\n/);
-  const declaredVars = new Map(); // varName -> type
-  let hasMain = false;
+function evalCall(node, scope, ctx) {
+  const name = calleeName(node.callee);
+  const args = node.arguments.map((a) => evalExpr(a, scope, ctx));
 
-  // Phase 1: Syntax and declaration check
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    const lineNum = i + 1;
-    if (!line || line.startsWith("//")) continue;
-    if (line === "{" || line === "}" || line === "};") continue;
+  if (ctx.functions.has(name)) return callUserFunction(name, args, node, ctx);
 
-    // Check for unsupported constructs
-    if (line.startsWith("if") || line.startsWith("else") || line.startsWith("for") || 
-        line.startsWith("while") || line.startsWith("switch")) {
-      errors.push({
-        line: lineNum,
-        message: `非対応の構文: ${line.split(/[\s({]/)[0]}`,
-        suggestion: `このコンパイラは変数宣言・代入・printf のみ対応しています。制御構文（if/for など）は使用できません。`,
-        code: line
-      });
-      continue;
-    }
-
-    // Check for main function
-    if (line.includes("main()")) {
-      hasMain = true;
-      continue;
-    }
-
-    // Variable declaration with initialization
-    const declWithInit = line.match(/^(int|float|double|char|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
-    if (declWithInit) {
-      const [, type, varName, expr] = declWithInit;
-      if (declaredVars.has(varName)) {
-        errors.push({
-          line: lineNum,
-          message: `変数 '${varName}' は既に宣言されています`,
-          suggestion: `別の変数名を使用するか、代入文で値を更新してください。`,
-          code: line
-        });
-      } else {
-        // Check for undefined variables in expression
-        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-        if (undefinedVars.length > 0) {
-          const undefinedList = [...new Set(undefinedVars)].join(", ");
-          errors.push({
-            line: lineNum,
-            message: `未定義の変数を使用しています: ${undefinedList}`,
-            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
-            code: line
-          });
-        } else {
-          declaredVars.set(varName, type);
-          try {
-            const value = evaluateExpression(expr, env);
-            env[varName] = value;
-            trace.push({ line: lineNum, action: `変数 ${varName}(${type}) を初期化`, detail: `${varName} = ${value}` });
-          } catch (e) {
-            errors.push({
-              line: lineNum,
-              message: `式の評価に失敗しました: ${expr}`,
-              suggestion: `数値、または定義済みの変数を使用してください。`,
-              code: line
-            });
-          }
-        }
-      }
-      continue;
-    }
-
-    // Variable assignment
-    const assign = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
-    if (assign) {
-      const [, varName, expr] = assign;
-      if (!declaredVars.has(varName)) {
-        errors.push({
-          line: lineNum,
-          message: `未定義の変数 '${varName}' に代入しようとしています`,
-          suggestion: `先に '${varName}' を宣言してください: int ${varName} = 初期値;`,
-          code: line
-        });
-      } else {
-        // Check for undefined variables in expression
-        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-        if (undefinedVars.length > 0) {
-          const undefinedList = [...new Set(undefinedVars)].join(", ");
-          errors.push({
-            line: lineNum,
-            message: `未定義の変数を使用しています: ${undefinedList}`,
-            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
-            code: line
-          });
-        } else {
-          try {
-            const value = evaluateExpression(expr, env);
-            env[varName] = value;
-            trace.push({ line: lineNum, action: `代入`, detail: `${varName} = ${value}` });
-          } catch (e) {
-            errors.push({
-              line: lineNum,
-              message: `式の評価に失敗しました: ${expr}`,
-              suggestion: `変数や演算子の綴りを確認してください。`,
-              code: line
-            });
-          }
-        }
-      }
-      continue;
-    }
-
-    // printf statement
-    const printf = line.match(/^printf\s*\(\s*(.+?)\s*(?:,\s*(.+))?\s*\);?$/);
-    if (printf) {
-      const [, formatStr, argsStr] = printf;
-      try {
-        const args = argsStr ? argsStr.split(",").map(arg => arg.trim()) : [];
-        
-        // Check for undefined variables in arguments
-        const usedVars = args.flatMap(arg => arg.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []);
-        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-        if (undefinedVars.length > 0) {
-          const undefinedList = [...new Set(undefinedVars)].join(", ");
-          errors.push({
-            line: lineNum,
-            message: `未定義の変数を使用しています: ${undefinedList}`,
-            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
-            code: line
-          });
-        } else {
-          let output = formatStr.replace(/^["']|["']$/g, "");
-          
-          // Replace format specifiers
-          let argIndex = 0;
-          output = output.replace(/%d|%f|%s/g, (match) => {
-            if (argIndex >= args.length) {
-              errors.push({
-                line: lineNum,
-                message: `フォーマット文字列に対して引数が不足しています`,
-                suggestion: `printf の第2引数以降で、フォーマット文字列内の %d/%f/%s の数分の引数を指定してください。`,
-                code: line
-              });
-              return match;
-            }
-            try {
-              const value = evaluateExpression(args[argIndex++], env);
-              return String(value);
-            } catch (e) {
-              errors.push({
-                line: lineNum,
-                message: `printf の引数評価に失敗: ${args[argIndex - 1]}`,
-                suggestion: `定義済みの変数を使用しているか確認してください。`,
-                code: line
-              });
-              return match;
-            }
-          });
-          
-          output = output.replace(/\\n/g, "\n");
-          trace.push({ line: lineNum, action: `出力`, detail: String(output) });
-        }
-      } catch (e) {
-        errors.push({
-          line: lineNum,
-          message: `printf の解析に失敗しました`,
-          suggestion: `printf("フォーマット", 引数1, 引数2, ...); の形式で記述してください。`,
-          code: line
-        });
-      }
-      continue;
-    }
-
-    // return statement
-    const ret = line.match(/^return\s+(.+?);?$/);
-    if (ret) {
-      const [, expr] = ret;
-      // Check for undefined variables
-      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-      if (undefinedVars.length > 0) {
-        const undefinedList = [...new Set(undefinedVars)].join(", ");
-        errors.push({
-          line: lineNum,
-          message: `未定義の変数を使用しています: ${undefinedList}`,
-          suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
-          code: line
-        });
-      } else {
-        try {
-          const value = evaluateExpression(expr, env);
-          trace.push({ line: lineNum, action: `return`, detail: String(value) });
-        } catch (e) {
-          errors.push({
-            line: lineNum,
-            message: `return式の評価に失敗しました: ${expr}`,
-            suggestion: `式が正しく記述されているか確認してください。`,
-            code: line
-          });
-        }
-      }
-      continue;
-    }
-
-    // Unknown statement
-    if (line && !line.startsWith("int main")) {
-      errors.push({
-        line: lineNum,
-        message: `認識できない文です`,
-        suggestion: `変数宣言 (int/float 等)、代入、printf、return のいずれかを使用してください。`,
-        code: line
-      });
-    }
-  }
-
-  if (!hasMain && trace.length === 0 && errors.length === 0) {
-    errors.push({
-      line: 0,
-      message: `main() 関数がありません`,
-      suggestion: `プログラムは main() { ... } 関数を含める必要があります。`,
-      code: ""
+  if (ctx.dialect === "c" && name === "printf") {
+    const fmt = args[0];
+    const rest = args.slice(1);
+    if (typeof fmt !== "string") throw new RunError("printf の最初の引数は文字列である必要があります", node.line, 'printf("%d", x); のように書いてください');
+    let argIdx = 0;
+    let out = fmt.replace(/%d|%f|%c|%s/g, (m) => {
+      if (argIdx >= rest.length) throw new RunError("フォーマット文字列に対して引数が不足しています", node.line, "printf の第2引数以降に十分な数の引数を指定してください");
+      const v = rest[argIdx++];
+      if (m === "%c") return String.fromCharCode(v);
+      return String(v);
     });
+    out = out.replace(/\\n/g, "\n");
+    ctx.output.push(out);
+    ctx.trace.push({ line: node.line, action: "出力", detail: out });
+    return undefined;
   }
-
-  if (errors.length > 0) {
-    return { trace, errors, output: "" };
+  if (ctx.dialect === "js" && name === "console.log") {
+    const out = args.map(formatVal).join(" ");
+    ctx.output.push(out + "\n");
+    ctx.trace.push({ line: node.line, action: "出力", detail: out });
+    return undefined;
   }
-
-  return { trace, errors: [], output: trace.filter((entry) => entry.action === "出力").map((entry) => entry.detail).join("\n") };
+  throw new RunError(
+    `未対応または未定義の関数呼び出しです: ${name}`,
+    node.line,
+    ctx.dialect === "c" ? "定義済みの関数名を確認するか、printf のみが組み込みで利用できます" : "定義済みの関数名を確認するか、console.log のみが組み込みで利用できます"
+  );
 }
 
-function compileJS(source) {
-  const env = {};
+function execStmt(node, scope, ctx) {
+  switch (node.type) {
+    case "Empty": return;
+    case "VarDecl": {
+      for (const d of node.declarations) {
+        let val;
+        if (d.isArray) {
+          const initVals = d.initList ? d.initList.map((e) => evalExpr(e, scope, ctx)) : null;
+          const size = d.sizeExpr ? evalExpr(d.sizeExpr, scope, ctx) : (initVals ? initVals.length : 0);
+          if (initVals && initVals.length > size) {
+            throw new RunError(`配列 '${d.name}' の初期化子の数(${initVals.length})が宣言サイズ(${size})より多いです`, node.line);
+          }
+          val = new Array(size).fill(0);
+          if (initVals) for (let k = 0; k < initVals.length; k++) val[k] = initVals[k];
+        } else {
+          val = d.init ? evalExpr(d.init, scope, ctx) : (ctx.dialect === "js" ? undefined : 0);
+        }
+        scopeDeclare(scope, d.name, val);
+        ctx.trace.push({ line: node.line, action: `変数 ${d.name} を初期化`, detail: `${d.name} = ${formatVal(val)}` });
+      }
+      return;
+    }
+    case "ExpressionStatement":
+      evalExpr(node.expression, scope, ctx);
+      return;
+    case "If": {
+      const test = truthy(evalExpr(node.test, scope, ctx));
+      ctx.trace.push({ line: node.line, action: "if 判定", detail: test ? "条件は真 → then節を実行" : "条件は偽 → else節を実行" });
+      if (test) execStmt(node.consequent, createScope(scope), ctx);
+      else if (node.alternate) execStmt(node.alternate, createScope(scope), ctx);
+      return;
+    }
+    case "While": {
+      let iter = 0;
+      while (truthy(evalExpr(node.test, scope, ctx))) {
+        iter++;
+        if (iter > ctx.maxLoop) { ctx.notes.push("while ループが上限回数に達したため停止しました(無限ループの可能性があります)"); break; }
+        try { execStmt(node.body, createScope(scope), ctx); }
+        catch (e) {
+          if (e instanceof BreakSignal) break;
+          if (e instanceof ContinueSignal) continue;
+          throw e;
+        }
+      }
+      return;
+    }
+    case "For": {
+      const loopScope = createScope(scope);
+      if (node.init) execStmt(node.init, loopScope, ctx);
+      let iter = 0;
+      while (node.test ? truthy(evalExpr(node.test, loopScope, ctx)) : true) {
+        iter++;
+        if (iter > ctx.maxLoop) { ctx.notes.push("for ループが上限回数に達したため停止しました(無限ループの可能性があります)"); break; }
+        try { execStmt(node.body, createScope(loopScope), ctx); }
+        catch (e) {
+          if (e instanceof BreakSignal) break;
+          if (!(e instanceof ContinueSignal)) throw e;
+        }
+        if (node.update) evalExpr(node.update, loopScope, ctx);
+      }
+      return;
+    }
+    case "Block": {
+      const blockScope = createScope(scope);
+      for (const s of node.body) execStmt(s, blockScope, ctx);
+      return;
+    }
+    case "Return": {
+      const val = node.argument ? evalExpr(node.argument, scope, ctx) : undefined;
+      ctx.trace.push({ line: node.line, action: "return", detail: node.argument ? formatVal(val) : "" });
+      throw new ReturnSignal(val);
+    }
+    case "Break": throw new BreakSignal();
+    case "Continue": throw new ContinueSignal();
+    default: throw new RunError(`未対応の文です: ${node.type}`, node.line);
+  }
+}
+
+function runProgram(ast, dialect) {
   const trace = [];
-  const errors = [];
-  const lines = source.split(/\r?\n/);
-  const declaredVars = new Set();
-
-  // Phase 1: Syntax and declaration check
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    const lineNum = i + 1;
-    if (!line || line.startsWith("//")) continue;
-    if (line === "{" || line === "}" || line === "};") continue;
-
-    // Check for unsupported constructs
-    if (line.startsWith("if") || line.startsWith("else") || line.startsWith("for") || 
-        line.startsWith("while") || line.startsWith("switch") || line.startsWith("function")) {
-      errors.push({
-        line: lineNum,
-        message: `非対応の構文: ${line.split(/[\s({]/)[0]}`,
-        suggestion: `このコンパイラは変数宣言・代入・console.log のみ対応しています。制御構文（if/for など）は使用できません。`,
-        code: line
-      });
-      continue;
-    }
-
-    // Variable declaration
-    const decl = line.match(/^(let|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
-    if (decl) {
-      const [, keyword, varName, expr] = decl;
-      if (declaredVars.has(varName)) {
-        errors.push({
-          line: lineNum,
-          message: `変数 '${varName}' は既に宣言されています`,
-          suggestion: `別の変数名を使用するか、代入文で値を更新してください。`,
-          code: line
-        });
-      } else {
-        // Check for undefined variables in expression
-        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-        if (undefinedVars.length > 0) {
-          const undefinedList = [...new Set(undefinedVars)].join(", ");
-          errors.push({
-            line: lineNum,
-            message: `未定義の変数を使用しています: ${undefinedList}`,
-            suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
-            code: line
-          });
-        } else {
-          declaredVars.add(varName);
-          try {
-            const value = evaluateExpression(expr, env);
-            env[varName] = value;
-            trace.push({ line: lineNum, action: `変数 ${varName} を初期化`, detail: `${varName} = ${value}` });
-          } catch (e) {
-            errors.push({
-              line: lineNum,
-              message: `式の評価に失敗しました: ${expr}`,
-              suggestion: `数値、文字列、または定義済みの変数を使用してください。`,
-              code: line
-            });
-          }
+  const notes = [];
+  const output = [];
+  const rootScope = createScope(null);
+  const ctx = {
+    trace, notes, output, dialect,
+    maxLoop: 5000,
+    functions: ast.functions || new Map(),
+    rootScope,
+    maxCallDepth: 400,
+    callDepth: 0,
+  };
+  try {
+    for (const stmt of ast.body) {
+      try {
+        execStmt(stmt, rootScope, ctx);
+      } catch (e) {
+        if (e instanceof ReturnSignal) break;
+        if (e instanceof BreakSignal || e instanceof ContinueSignal) {
+          throw new RunError("break/continue はループの外では使用できません", stmt.line);
         }
+        throw e;
       }
-      continue;
     }
-
-    // Variable assignment
-    const assign = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
-    if (assign) {
-      const [, varName, expr] = assign;
-      if (!declaredVars.has(varName)) {
-        errors.push({
-          line: lineNum,
-          message: `未定義の変数 '${varName}' に代入しようとしています`,
-          suggestion: `先に '${varName}' を宣言してください: let ${varName} = 初期値;`,
-          code: line
-        });
-      } else {
-        // Check for undefined variables in expression
-        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-        if (undefinedVars.length > 0) {
-          const undefinedList = [...new Set(undefinedVars)].join(", ");
-          errors.push({
-            line: lineNum,
-            message: `未定義の変数を使用しています: ${undefinedList}`,
-            suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
-            code: line
-          });
-        } else {
-          try {
-            const value = evaluateExpression(expr, env);
-            env[varName] = value;
-            trace.push({ line: lineNum, action: `代入`, detail: `${varName} = ${value}` });
-          } catch (e) {
-            errors.push({
-              line: lineNum,
-              message: `式の評価に失敗しました: ${expr}`,
-              suggestion: `変数や演算子の綴りを確認してください。`,
-              code: line
-            });
-          }
-        }
+    if (dialect === "c" && ctx.functions.size > 0) {
+      if (!ctx.functions.has("main")) {
+        throw new RunError("main 関数が見つかりません", 0, "int main() { ... } のように main 関数を定義してください");
       }
-      continue;
+      callUserFunction("main", [], { line: 0 }, ctx);
     }
-
-    // console.log
-    const log = line.match(/^console\.log\s*\(\s*(.+?)\s*\);?$/);
-    if (log) {
-      const [, expr] = log;
-      // Check for undefined variables
-      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-      if (undefinedVars.length > 0) {
-        const undefinedList = [...new Set(undefinedVars)].join(", ");
-        errors.push({
-          line: lineNum,
-          message: `未定義の変数を使用しています: ${undefinedList}`,
-          suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
-          code: line
-        });
-      } else {
-        try {
-          const value = evaluateExpression(expr, env);
-          trace.push({ line: lineNum, action: `出力`, detail: String(value) });
-        } catch (e) {
-          errors.push({
-            line: lineNum,
-            message: `出力式の評価に失敗しました: ${expr}`,
-            suggestion: `定義済みの変数を使用しているか確認してください。`,
-            code: line
-          });
-        }
-      }
-      continue;
+  } catch (e) {
+    if (e instanceof RunError) {
+      return { trace, errors: [{ line: e.line || 0, message: e.message, suggestion: e.suggestion || "", code: "" }], output: "" };
     }
-
-    // return statement
-    const ret = line.match(/^return\s+(.+?);?$/);
-    if (ret) {
-      const [, expr] = ret;
-      // Check for undefined variables
-      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
-      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
-      if (undefinedVars.length > 0) {
-        const undefinedList = [...new Set(undefinedVars)].join(", ");
-        errors.push({
-          line: lineNum,
-          message: `未定義の変数を使用しています: ${undefinedList}`,
-          suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
-          code: line
-        });
-      } else {
-        try {
-          const value = evaluateExpression(expr, env);
-          trace.push({ line: lineNum, action: `return`, detail: String(value) });
-        } catch (e) {
-          errors.push({
-            line: lineNum,
-            message: `return式の評価に失敗しました: ${expr}`,
-            suggestion: `式が正しく記述されているか確認してください。`,
-            code: line
-          });
-        }
-      }
-      continue;
-    }
-
-    // Unknown statement
-    if (line) {
-      errors.push({
-        line: lineNum,
-        message: `認識できない文です`,
-        suggestion: `変数宣言 (let/const/var)、代入、console.log、return のいずれかを使用してください。`,
-        code: line
-      });
-    }
+    return { trace, errors: [{ line: 0, message: e.message || "実行時に不明なエラーが発生しました", suggestion: "", code: "" }], output: "" };
   }
-
-  if (errors.length > 0) {
-    return { trace, errors, output: "" };
-  }
-
-  return { trace, errors: [], output: trace.filter((entry) => entry.action === "出力").map((entry) => entry.detail).join("\n") };
+  return { trace, errors: [], output: output.join(""), notes };
 }
 
-function DebugPage({ title, subtitle, source, setSource, result, error, onRun, placeholder, exampleCode, exampleLabel, languageLabel }) {
+function runSource(source, dialect) {
+  const lines = source.split(/\r?\n/);
+  let tokenizeResult;
+  try {
+    tokenizeResult = tokenize(source);
+  } catch (e) {
+    if (e instanceof CompileError) {
+      return { trace: [], errors: [{ line: e.line, message: e.message, suggestion: e.suggestion, code: e.code, column: e.column || null }], output: "" };
+    }
+    return { trace: [], errors: [{ line: 0, message: e.message || "字句解析エラー", suggestion: "", code: "" }], output: "" };
+  }
+  const { tokens, directives } = tokenizeResult;
+  let ast;
+  try {
+    ast = parseProgram(tokens, lines, dialect);
+  } catch (e) {
+    if (e instanceof CompileError) {
+      return { trace: [], errors: [{ line: e.line, message: e.message, suggestion: e.suggestion, code: e.code, column: e.column || null }], output: "" };
+    }
+    return { trace: [], errors: [{ line: 0, message: e.message || "構文解析エラー", suggestion: "", code: "" }], output: "" };
+  }
+  const result = runProgram(ast, dialect);
+  if (directives.length > 0 && result.errors.length === 0) {
+    result.notes = [
+      `プリプロセッサ指令(${directives.map((d) => d.text).join(", ")})は読み飛ばされます。このインタプリタは #include の中身(標準ライブラリ)を実際には読み込みません。printf など対応済みの組み込み関数はそのまま使えます。`,
+      ...(result.notes || []),
+    ];
+  }
+  return result;
+}
+
+function compileC(source) { return runSource(source, "c"); }
+function compileJS(source) { return runSource(source, "js"); }
+
+
+
+const C_EXAMPLES = [
+  {
+    label: "正常な例",
+    code: "int main() {\n  int x = 1;\n  for (int i = 0; i < 5; i++) {\n    x = x + i;\n    if (x > 5) {\n      printf(\"big: %d\\n\", x);\n    } else {\n      printf(\"small: %d\\n\", x);\n    }\n  }\n  printf(\"result: %d\\n\", x);\n  return 0;\n}",
+  },
+  {
+    label: "配列+関数(オフバイワン)",
+    code: "#include <stdio.h>\n\nint sum(int arr[], int n) {\n    int total = 0;\n    for (int i = 0; i < n - 1; i++) {\n        total += arr[i];\n    }\n    return total;\n}\n\nint main(void) {\n    int arr[] = {1, 2, 3, 4, 5};\n    printf(\"%d\\n\", sum(arr, 5));\n    return 0;\n}",
+  },
+  {
+    label: "セミコロン忘れ",
+    code: "int main() {\n  int x = 1\n  printf(\"%d\", x);\n  return 0;\n}",
+  },
+  {
+    label: "未定義の変数",
+    code: "int main() {\n  int total = 0;\n  total = total + count;\n  printf(\"%d\", total);\n  return 0;\n}",
+  },
+  {
+    label: "波括弧の閉じ忘れ",
+    code: "int main() {\n  int x = 3;\n  if (x > 0 {\n    printf(\"positive\\n\");\n  }\n  return 0;\n}",
+  },
+  {
+    label: "0で割る",
+    code: "int main() {\n  int a = 10;\n  int b = 0;\n  printf(\"%d\", a / b);\n  return 0;\n}",
+  },
+  {
+    label: "配列の範囲外アクセス",
+    code: "int main() {\n  int arr[3] = {1, 2, 3};\n  printf(\"%d\", arr[3]);\n  return 0;\n}",
+  },
+];
+
+const JS_EXAMPLES = [
+  {
+    label: "正常な例",
+    code: "let x = 1;\nfor (let i = 0; i < 5; i++) {\n  x = x + i;\n  if (x > 5) {\n    console.log(\"big:\", x);\n  } else {\n    console.log(\"small:\", x);\n  }\n}\nconsole.log(\"result:\", x);",
+  },
+  {
+    label: "配列+関数(再帰)",
+    code: "function factorial(n) {\n  if (n <= 1) {\n    return 1;\n  }\n  return n * factorial(n - 1);\n}\n\nlet nums = [1, 2, 3, 4, 5];\nlet total = 0;\nfor (let i = 0; i < nums.length; i++) {\n  total += nums[i];\n}\nconsole.log(\"sum:\", total);\nconsole.log(\"5! =\", factorial(5));",
+  },
+  {
+    label: "セミコロン忘れ",
+    code: "let x = 1\nlet y = 2;\nconsole.log(x + y);",
+  },
+  {
+    label: "未定義の変数",
+    code: "let total = 0;\ntotal = total + count;\nconsole.log(total);",
+  },
+  {
+    label: "波括弧の閉じ忘れ",
+    code: "let x = 3;\nif (x > 0 {\n  console.log(\"positive\");\n}",
+  },
+  {
+    label: "0で割る",
+    code: "let a = 10;\nlet b = 0;\nconsole.log(a / b);",
+  },
+  {
+    label: "配列の範囲外アクセス",
+    code: "let arr = [1, 2, 3];\nconsole.log(arr[3]);",
+  },
+];
+
+function DebugPage({ title, subtitle, source, setSource, result, error, onRun, placeholder, examples, languageLabel }) {
   return (
     <div className="ws-row">
       <div className="ws-col">
@@ -841,7 +1324,12 @@ function DebugPage({ title, subtitle, source, setSource, result, error, onRun, p
           />
           <div className="ws-buttons">
             <button className="ws-btn primary" onClick={onRun}>コンパイル</button>
-            <button className="ws-btn" onClick={() => setSource(exampleCode)}>サンプルを読み込む</button>
+          </div>
+          <p className="ws-note" style={{ color: "var(--dim)" }}>サンプルコード</p>
+          <div className="ws-buttons">
+            {examples.map((ex) => (
+              <button key={ex.label} className="ws-btn" onClick={() => setSource(ex.code)}>{ex.label}</button>
+            ))}
           </div>
         </div>
       </div>
@@ -856,16 +1344,31 @@ function DebugPage({ title, subtitle, source, setSource, result, error, onRun, p
             <>
               {result.errors && result.errors.length > 0 ? (
                 <div style={{ marginBottom: 12 }}>
-                  {result.errors.map((err, idx) => (
-                    <div key={idx} className="ws-error" style={{ marginBottom: 8, paddingLeft: 12, borderLeft: "3px solid var(--danger)" }}>
-                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                        {err.line > 0 ? `行 ${err.line}` : "コンパイルエラー"}
+                  {result.errors.map((err, idx) => {
+                    const caret = err.code && err.column
+                      ? err.code.slice(0, err.column - 1).replace(/\t/g, "  ").replace(/[^\s]/g, " ") + "^"
+                      : null;
+                    return (
+                      <div key={idx} className="ws-error" style={{ marginBottom: 8, paddingLeft: 12, borderLeft: "3px solid var(--danger)" }}>
+                        <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                          {err.line > 0 ? `行 ${err.line}${err.column ? `・${err.column}文字目` : ""}` : "コンパイルエラー"}
+                        </div>
+                        <div style={{ marginBottom: 4, fontSize: 13 }}>{err.message}</div>
+                        {err.code && (
+                          <div style={{ fontSize: 12, color: "var(--warn)", fontFamily: "monospace", marginBottom: 4, padding: "4px 8px", background: "rgba(251,191,36,0.1)", borderRadius: 4, whiteSpace: "pre", overflowX: "auto", tabSize: 2 }}>
+                            <div>{err.code}</div>
+                            {caret && <div style={{ color: "var(--danger)" }}>{caret}</div>}
+                          </div>
+                        )}
+                        {err.suggestion && (
+                          <div style={{ fontSize: 12, color: "var(--space)", display: "flex", gap: 6, alignItems: "flex-start" }}>
+                            <span>💡</span>
+                            <span><b>直し方: </b>{err.suggestion}</span>
+                          </div>
+                        )}
                       </div>
-                      <div style={{ marginBottom: 4, fontSize: 13 }}>{err.message}</div>
-                      {err.code && <div style={{ fontSize: 12, color: "var(--warn)", fontFamily: "monospace", marginBottom: 4, padding: "4px 8px", background: "rgba(251,191,36,0.1)", borderRadius: 4 }}>{err.code}</div>}
-                      <div style={{ fontSize: 12, color: "var(--space)" }}>💡 {err.suggestion}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <>
@@ -886,6 +1389,9 @@ function DebugPage({ title, subtitle, source, setSource, result, error, onRun, p
                       </div>
                     </div>
                   )}
+                  {result.notes && result.notes.length > 0 && result.notes.map((n, i) => (
+                    <p className="ws-note" key={i}>{n}</p>
+                  ))}
                 </>
               )}
             </>
@@ -1052,17 +1558,182 @@ function WhitespacePage({ source, setSource, result, error, charCounts, handleTe
   );
 }
 
+/* ---------------------------------------------------------
+   React debug page: really renders the pasted component with
+   real React + real Hooks, so bugs like infinite re-render
+   loops surface as genuine React errors, not simulated ones.
+--------------------------------------------------------- */
+
+const BABEL_STANDALONE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js";
+
+const RERENDER_HINT =
+  "onClick={setCount(count + 1)} のように () => を付けずに関数を直接呼び出すと、レンダー中に即座に実行されてしまい、再レンダーが無限に発生します。onClick={() => setCount(count + 1)} のように矢印関数で包んでください。";
+
+// Finds the trailing JSX "mount expression" (e.g. `<Counter />`) at the end of
+// the pasted source, growing the candidate slice upward one line at a time
+// until Babel can parse it as a standalone expression.
+function splitReactDefsAndRender(source) {
+  const lines = source.split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end--;
+  if (typeof window !== "undefined" && window.Babel) {
+    for (let start = end - 1; start >= 0; start--) {
+      const candidate = lines.slice(start, end).join("\n").trim();
+      if (!candidate.startsWith("<")) continue;
+      try {
+        window.Babel.transform(`(${candidate.replace(/;\s*$/, "")});`, { presets: [["react", { runtime: "classic" }]] });
+        return { defsSource: lines.slice(0, start).join("\n"), renderSource: candidate.replace(/;\s*$/, "") };
+      } catch (e) {
+        continue;
+      }
+    }
+  }
+  return { defsSource: source, renderSource: null };
+}
+
+class ReactPreviewErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error, info) {
+    if (this.props.onError) this.props.onError(error, info);
+  }
+  render() {
+    if (this.state.hasError) return null;
+    return this.props.children;
+  }
+}
+
+const REACT_EXAMPLES = [
+  {
+    label: "正常な例(矢印関数あり)",
+    code:
+      "function Counter() {\n  const [count, setCount] = useState(0);\n  return (\n    <button onClick={() => setCount(count + 1)}>\n      {count}\n    </button>\n  );\n}\n\n<Counter />",
+  },
+  {
+    label: "バグ例(無限レンダー)",
+    code:
+      "function Counter() {\n  const [count, setCount] = useState(0);\n  return (\n    <button onClick={setCount(count + 1)}>\n      {count}\n    </button>\n  );\n}\n\n<Counter />",
+  },
+];
+
+function ReactDebugPage({
+  source, setSource, onRun, examples,
+  reactElement, reactCompileError, reactRuntimeError, reactRunId,
+  babelReady, babelLoadFailed, onBoundaryError,
+}) {
+  return (
+    <div className="ws-row">
+      <div className="ws-col">
+        <div className="ws-panel">
+          <h3>Reactコード</h3>
+          <textarea
+            className="ws-input"
+            style={{ minHeight: 220 }}
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+            spellCheck={false}
+            placeholder={"コンポーネントを定義し、最後に <ComponentName /> と書いてください"}
+          />
+          <div className="ws-buttons">
+            <button className="ws-btn primary" onClick={onRun}>実行</button>
+          </div>
+          <p className="ws-note" style={{ color: "var(--dim)" }}>サンプルコード</p>
+          <div className="ws-buttons">
+            {examples.map((ex) => (
+              <button key={ex.label} className="ws-btn" onClick={() => setSource(ex.code)}>{ex.label}</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="ws-col">
+        <div className="ws-panel">
+          <h3>プレビュー</h3>
+          <p className="ws-sub" style={{ marginBottom: 10 }}>
+            useState などの React Hooks に対応した簡易プレビューです。実際に React 上でレンダリングされるため、無限レンダーなどの実行時エラーも本物のエラーとして表示されます。
+          </p>
+          <div
+            className="ws-output-box"
+            style={{ minHeight: 160, background: "#f4f6f5", color: "#111318", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
+          >
+            {reactCompileError ? (
+              <div className="ws-error" style={{ width: "100%" }}>{reactCompileError}</div>
+            ) : !babelReady ? (
+              babelLoadFailed ? (
+                <span style={{ color: "var(--danger)" }}>Babel の読み込みに失敗しました(ネットワーク設定を確認してください)</span>
+              ) : (
+                <span style={{ color: "#666" }}>Babel を読み込み中...</span>
+              )
+            ) : (
+              <ReactPreviewErrorBoundary key={reactRunId} onError={onBoundaryError}>
+                {reactElement}
+              </ReactPreviewErrorBoundary>
+            )}
+          </div>
+          {reactRuntimeError && (
+            <div className="ws-error" style={{ marginTop: 10 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>実行時エラー</div>
+              <div style={{ marginBottom: 4, fontSize: 13 }}>{reactRuntimeError}</div>
+              {reactRuntimeError.indexOf("Too many re-renders") !== -1 && (
+                <div style={{ fontSize: 12, color: "var(--space)", display: "flex", gap: 6, alignItems: "flex-start" }}>
+                  <span>💡</span>
+                  <span><b>直し方: </b>{RERENDER_HINT}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function WhitespaceTranslator() {
   const [activePage, setActivePage] = useState("whitespace");
   const [source, setSource] = useState(EXAMPLE_OK);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
-  const [cSource, setCSource] = useState("int main() {\n  int x = 1;\n  x = x + 1;\n  printf(\"%d\", x);\n  return 0;\n}");
+  const [cSource, setCSource] = useState(C_EXAMPLES[0].code);
   const [cResult, setCResult] = useState(null);
   const [cError, setCError] = useState(null);
-  const [jsSource, setJsSource] = useState("let x = 1;\nx = x + 1;\nconsole.log(x);");
+  const [jsSource, setJsSource] = useState(JS_EXAMPLES[0].code);
   const [jsResult, setJsResult] = useState(null);
   const [jsError, setJsError] = useState(null);
+
+  const [reactSource, setReactSource] = useState(REACT_EXAMPLES[0].code);
+  const [reactElement, setReactElement] = useState(null);
+  const [reactCompileError, setReactCompileError] = useState(null);
+  const [reactRuntimeError, setReactRuntimeError] = useState(null);
+  const [reactRunId, setReactRunId] = useState(0);
+  const [babelReady, setBabelReady] = useState(false);
+  const [babelLoadFailed, setBabelLoadFailed] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.Babel) { setBabelReady(true); return; }
+    let script = document.querySelector('script[data-babel-standalone="true"]');
+    if (!script) {
+      script = document.createElement("script");
+      script.src = BABEL_STANDALONE_SRC;
+      script.async = true;
+      script.setAttribute("data-babel-standalone", "true");
+      document.head.appendChild(script);
+    }
+    const onLoad = () => setBabelReady(true);
+    const onErr = () => setBabelLoadFailed(true);
+    script.addEventListener("load", onLoad);
+    script.addEventListener("error", onErr);
+    if (window.Babel) setBabelReady(true);
+    return () => {
+      script.removeEventListener("load", onLoad);
+      script.removeEventListener("error", onErr);
+    };
+  }, []);
 
   const charCounts = useMemo(() => {
     let s = 0, t = 0, n = 0;
@@ -1116,6 +1787,42 @@ export default function WhitespaceTranslator() {
       setJsError(e.message || "JavaScript コンパイル中に不明なエラーが発生しました");
     }
   }, [jsSource]);
+
+  const handleRunReact = useCallback(() => {
+    setReactCompileError(null);
+    setReactRuntimeError(null);
+    setReactElement(null);
+    if (typeof window === "undefined" || !window.Babel) {
+      setReactCompileError("Babel の読み込みが完了していません。少し待ってからもう一度お試しください。");
+      return;
+    }
+    try {
+      const { defsSource, renderSource } = splitReactDefsAndRender(reactSource);
+      const compiledDefs = window.Babel.transform(defsSource, { presets: [["react", { runtime: "classic" }]] }).code;
+      let bodyCode = compiledDefs;
+      if (renderSource) {
+        const compiledRender = window.Babel.transform(`(${renderSource});`, { presets: [["react", { runtime: "classic" }]] }).code;
+        const exprText = compiledRender.trim().replace(/;\s*$/, "");
+        bodyCode += "\nreturn " + exprText + ";";
+      } else {
+        bodyCode += "\nreturn null;";
+      }
+      // eslint-disable-next-line no-new-func
+      const factory = new Function("React", "useState", "useEffect", "useMemo", "useCallback", "useRef", bodyCode);
+      const element = factory(React, useState, useEffect, useMemo, useCallback, useRef);
+      setReactElement(element);
+      if (!renderSource) {
+        setReactCompileError("描画対象が見つかりませんでした。コードの最後に <ComponentName /> の行を追加してください。");
+      }
+      setReactRunId((id) => id + 1);
+    } catch (e) {
+      setReactCompileError(e.message || "コンパイル中に不明なエラーが発生しました");
+    }
+  }, [reactSource]);
+
+  const handleReactBoundaryError = useCallback((err) => {
+    setReactRuntimeError(err && err.message ? err.message : String(err));
+  }, []);
 
   return (
     <div className="ws-app">
@@ -1233,6 +1940,7 @@ export default function WhitespaceTranslator() {
         <button className={`ws-nav-btn ${activePage === "whitespace" ? "active" : ""}`} onClick={() => setActivePage("whitespace")}>Whitespace</button>
         <button className={`ws-nav-btn ${activePage === "c" ? "active" : ""}`} onClick={() => setActivePage("c")}>C デバッグ</button>
         <button className={`ws-nav-btn ${activePage === "js" ? "active" : ""}`} onClick={() => setActivePage("js")}>JS デバッグ</button>
+        <button className={`ws-nav-btn ${activePage === "react" ? "active" : ""}`} onClick={() => setActivePage("react")}>React デバッグ</button>
       </div>
 
       {activePage === "whitespace" ? (
@@ -1250,28 +1958,42 @@ export default function WhitespaceTranslator() {
       ) : activePage === "c" ? (
         <DebugPage
           title="C言語コンパイラ"
-          subtitle="変数宣言・代入・printf に対応した簡易的な C コンパイラです。構文エラーはここで表示されます。"
+          subtitle="変数宣言・代入・if/for/while・配列・関数・printf に対応した簡易的な C インタプリタです。#include 等のプリプロセッサ指令は読み飛ばされます。"
           source={cSource}
           setSource={setCSource}
           result={cResult}
           error={cError}
           onRun={handleRunC}
-          placeholder={'例: int x = 1; x = x + 1; printf("%d", x);'}
-          exampleCode={"int main() {\n  int x = 1;\n  x = x + 1;\n  printf(\"%d\", x);\n  return 0;\n}"}
+          placeholder={'例: int x = 1; if (x > 0) { printf("%d", x); }'}
+          examples={C_EXAMPLES}
           languageLabel="C"
         />
-      ) : (
+      ) : activePage === "js" ? (
         <DebugPage
           title="JavaScriptコンパイラ"
-          subtitle="変数宣言・代入・console.log に対応した簡易的な JavaScript コンパイラです。構文エラーはここで表示されます。"
+          subtitle="変数宣言・代入・if/for/while・配列・関数・console.log に対応した簡易的な JavaScript インタプリタです。構文エラーや実行時エラーはここで表示されます。"
           source={jsSource}
           setSource={setJsSource}
           result={jsResult}
           error={jsError}
           onRun={handleRunJS}
-          placeholder="例: let x = 1; x = x + 1; console.log(x);"
-          exampleCode={"let x = 1;\nx = x + 1;\nconsole.log(x);"}
+          placeholder="例: let x = 1; if (x > 0) { console.log(x); }"
+          examples={JS_EXAMPLES}
           languageLabel="JavaScript"
+        />
+      ) : (
+        <ReactDebugPage
+          source={reactSource}
+          setSource={setReactSource}
+          onRun={handleRunReact}
+          examples={REACT_EXAMPLES}
+          reactElement={reactElement}
+          reactCompileError={reactCompileError}
+          reactRuntimeError={reactRuntimeError}
+          reactRunId={reactRunId}
+          babelReady={babelReady}
+          babelLoadFailed={babelLoadFailed}
+          onBoundaryError={handleReactBoundaryError}
         />
       )}
     </div>
