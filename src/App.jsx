@@ -383,152 +383,524 @@ function encodeWhitespaceChar(ch) {
 }
 
 /* ---------------------------------------------------------
-   Main component
+   Simple C / JS debug runners (demo subset)
 --------------------------------------------------------- */
 
-export default function WhitespaceTranslator() {
-  const [source, setSource] = useState(EXAMPLE_OK);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState(null);
+function evaluateExpression(expr, env) {
+  const normalized = expr.trim().replace(/\s+/g, " ");
+  if (/^".*"$/.test(normalized)) return normalized.slice(1, -1);
+  if (/^'.*'$/.test(normalized)) return normalized.slice(1, -1);
+  if (/^-?\d+$/.test(normalized)) return Number(normalized);
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(normalized)) return env[normalized] ?? 0;
+  const safeExpr = normalized.replace(/([A-Za-z_][A-Za-z0-9_]*)/g, (match) => {
+    return env[match] !== undefined ? JSON.stringify(env[match]) : "undefined";
+  });
+  try {
+    return Function(`"use strict"; return (${safeExpr})`)();
+  } catch (e) {
+    return NaN;
+  }
+}
 
-  const charCounts = useMemo(() => {
-    let s = 0, t = 0, n = 0;
-    for (const ch of source) { if (ch === " ") s++; else if (ch === "\t") t++; else if (ch === "\n") n++; }
-    return { s, t, n };
-  }, [source]);
+function compileC(source) {
+  const env = {};
+  const trace = [];
+  const errors = [];
+  const lines = source.split(/\r?\n/);
+  const declaredVars = new Map(); // varName -> type
+  let hasMain = false;
 
-  const handleTextareaKeyDown = useCallback((e) => {
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const el = e.target;
-      const start = el.selectionStart;
-      const end = el.selectionEnd;
-      const next = source.slice(0, start) + "\t" + source.slice(end);
-      setSource(next);
-      // restore cursor position right after the inserted tab, on next tick
-      requestAnimationFrame(() => {
-        el.selectionStart = el.selectionEnd = start + 1;
+  // Phase 1: Syntax and declaration check
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const lineNum = i + 1;
+    if (!line || line.startsWith("//")) continue;
+    if (line === "{" || line === "}" || line === "};") continue;
+
+    // Check for unsupported constructs
+    if (line.startsWith("if") || line.startsWith("else") || line.startsWith("for") || 
+        line.startsWith("while") || line.startsWith("switch")) {
+      errors.push({
+        line: lineNum,
+        message: `非対応の構文: ${line.split(/[\s({]/)[0]}`,
+        suggestion: `このコンパイラは変数宣言・代入・printf のみ対応しています。制御構文（if/for など）は使用できません。`,
+        code: line
+      });
+      continue;
+    }
+
+    // Check for main function
+    if (line.includes("main()")) {
+      hasMain = true;
+      continue;
+    }
+
+    // Variable declaration with initialization
+    const declWithInit = line.match(/^(int|float|double|char|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
+    if (declWithInit) {
+      const [, type, varName, expr] = declWithInit;
+      if (declaredVars.has(varName)) {
+        errors.push({
+          line: lineNum,
+          message: `変数 '${varName}' は既に宣言されています`,
+          suggestion: `別の変数名を使用するか、代入文で値を更新してください。`,
+          code: line
+        });
+      } else {
+        // Check for undefined variables in expression
+        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+        if (undefinedVars.length > 0) {
+          const undefinedList = [...new Set(undefinedVars)].join(", ");
+          errors.push({
+            line: lineNum,
+            message: `未定義の変数を使用しています: ${undefinedList}`,
+            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
+            code: line
+          });
+        } else {
+          declaredVars.set(varName, type);
+          try {
+            const value = evaluateExpression(expr, env);
+            env[varName] = value;
+            trace.push({ line: lineNum, action: `変数 ${varName}(${type}) を初期化`, detail: `${varName} = ${value}` });
+          } catch (e) {
+            errors.push({
+              line: lineNum,
+              message: `式の評価に失敗しました: ${expr}`,
+              suggestion: `数値、または定義済みの変数を使用してください。`,
+              code: line
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // Variable assignment
+    const assign = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
+    if (assign) {
+      const [, varName, expr] = assign;
+      if (!declaredVars.has(varName)) {
+        errors.push({
+          line: lineNum,
+          message: `未定義の変数 '${varName}' に代入しようとしています`,
+          suggestion: `先に '${varName}' を宣言してください: int ${varName} = 初期値;`,
+          code: line
+        });
+      } else {
+        // Check for undefined variables in expression
+        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+        if (undefinedVars.length > 0) {
+          const undefinedList = [...new Set(undefinedVars)].join(", ");
+          errors.push({
+            line: lineNum,
+            message: `未定義の変数を使用しています: ${undefinedList}`,
+            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
+            code: line
+          });
+        } else {
+          try {
+            const value = evaluateExpression(expr, env);
+            env[varName] = value;
+            trace.push({ line: lineNum, action: `代入`, detail: `${varName} = ${value}` });
+          } catch (e) {
+            errors.push({
+              line: lineNum,
+              message: `式の評価に失敗しました: ${expr}`,
+              suggestion: `変数や演算子の綴りを確認してください。`,
+              code: line
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // printf statement
+    const printf = line.match(/^printf\s*\(\s*(.+?)\s*(?:,\s*(.+))?\s*\);?$/);
+    if (printf) {
+      const [, formatStr, argsStr] = printf;
+      try {
+        const args = argsStr ? argsStr.split(",").map(arg => arg.trim()) : [];
+        
+        // Check for undefined variables in arguments
+        const usedVars = args.flatMap(arg => arg.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []);
+        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+        if (undefinedVars.length > 0) {
+          const undefinedList = [...new Set(undefinedVars)].join(", ");
+          errors.push({
+            line: lineNum,
+            message: `未定義の変数を使用しています: ${undefinedList}`,
+            suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
+            code: line
+          });
+        } else {
+          let output = formatStr.replace(/^["']|["']$/g, "");
+          
+          // Replace format specifiers
+          let argIndex = 0;
+          output = output.replace(/%d|%f|%s/g, (match) => {
+            if (argIndex >= args.length) {
+              errors.push({
+                line: lineNum,
+                message: `フォーマット文字列に対して引数が不足しています`,
+                suggestion: `printf の第2引数以降で、フォーマット文字列内の %d/%f/%s の数分の引数を指定してください。`,
+                code: line
+              });
+              return match;
+            }
+            try {
+              const value = evaluateExpression(args[argIndex++], env);
+              return String(value);
+            } catch (e) {
+              errors.push({
+                line: lineNum,
+                message: `printf の引数評価に失敗: ${args[argIndex - 1]}`,
+                suggestion: `定義済みの変数を使用しているか確認してください。`,
+                code: line
+              });
+              return match;
+            }
+          });
+          
+          output = output.replace(/\\n/g, "\n");
+          trace.push({ line: lineNum, action: `出力`, detail: String(output) });
+        }
+      } catch (e) {
+        errors.push({
+          line: lineNum,
+          message: `printf の解析に失敗しました`,
+          suggestion: `printf("フォーマット", 引数1, 引数2, ...); の形式で記述してください。`,
+          code: line
+        });
+      }
+      continue;
+    }
+
+    // return statement
+    const ret = line.match(/^return\s+(.+?);?$/);
+    if (ret) {
+      const [, expr] = ret;
+      // Check for undefined variables
+      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+      if (undefinedVars.length > 0) {
+        const undefinedList = [...new Set(undefinedVars)].join(", ");
+        errors.push({
+          line: lineNum,
+          message: `未定義の変数を使用しています: ${undefinedList}`,
+          suggestion: `先に以下を宣言してください: int ${undefinedVars[0]} = 初期値;`,
+          code: line
+        });
+      } else {
+        try {
+          const value = evaluateExpression(expr, env);
+          trace.push({ line: lineNum, action: `return`, detail: String(value) });
+        } catch (e) {
+          errors.push({
+            line: lineNum,
+            message: `return式の評価に失敗しました: ${expr}`,
+            suggestion: `式が正しく記述されているか確認してください。`,
+            code: line
+          });
+        }
+      }
+      continue;
+    }
+
+    // Unknown statement
+    if (line && !line.startsWith("int main")) {
+      errors.push({
+        line: lineNum,
+        message: `認識できない文です`,
+        suggestion: `変数宣言 (int/float 等)、代入、printf、return のいずれかを使用してください。`,
+        code: line
       });
     }
-  }, [source]);
+  }
 
-  const handleTranslate = useCallback(() => {
-    setError(null);
-    setResult(null);
-    try {
-      const instructions = parseWhitespace(source);
-      const { output, notes, outputTrace } = simulate(instructions);
-      setResult({ instructions, output, notes, outputTrace });
-    } catch (e) {
-      setError(e.message || "解析中に不明なエラーが発生しました");
+  if (!hasMain && trace.length === 0 && errors.length === 0) {
+    errors.push({
+      line: 0,
+      message: `main() 関数がありません`,
+      suggestion: `プログラムは main() { ... } 関数を含める必要があります。`,
+      code: ""
+    });
+  }
+
+  if (errors.length > 0) {
+    return { trace, errors, output: "" };
+  }
+
+  return { trace, errors: [], output: trace.filter((entry) => entry.action === "出力").map((entry) => entry.detail).join("\n") };
+}
+
+function compileJS(source) {
+  const env = {};
+  const trace = [];
+  const errors = [];
+  const lines = source.split(/\r?\n/);
+  const declaredVars = new Set();
+
+  // Phase 1: Syntax and declaration check
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const lineNum = i + 1;
+    if (!line || line.startsWith("//")) continue;
+    if (line === "{" || line === "}" || line === "};") continue;
+
+    // Check for unsupported constructs
+    if (line.startsWith("if") || line.startsWith("else") || line.startsWith("for") || 
+        line.startsWith("while") || line.startsWith("switch") || line.startsWith("function")) {
+      errors.push({
+        line: lineNum,
+        message: `非対応の構文: ${line.split(/[\s({]/)[0]}`,
+        suggestion: `このコンパイラは変数宣言・代入・console.log のみ対応しています。制御構文（if/for など）は使用できません。`,
+        code: line
+      });
+      continue;
     }
-  }, [source]);
 
+    // Variable declaration
+    const decl = line.match(/^(let|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
+    if (decl) {
+      const [, keyword, varName, expr] = decl;
+      if (declaredVars.has(varName)) {
+        errors.push({
+          line: lineNum,
+          message: `変数 '${varName}' は既に宣言されています`,
+          suggestion: `別の変数名を使用するか、代入文で値を更新してください。`,
+          code: line
+        });
+      } else {
+        // Check for undefined variables in expression
+        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+        if (undefinedVars.length > 0) {
+          const undefinedList = [...new Set(undefinedVars)].join(", ");
+          errors.push({
+            line: lineNum,
+            message: `未定義の変数を使用しています: ${undefinedList}`,
+            suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
+            code: line
+          });
+        } else {
+          declaredVars.add(varName);
+          try {
+            const value = evaluateExpression(expr, env);
+            env[varName] = value;
+            trace.push({ line: lineNum, action: `変数 ${varName} を初期化`, detail: `${varName} = ${value}` });
+          } catch (e) {
+            errors.push({
+              line: lineNum,
+              message: `式の評価に失敗しました: ${expr}`,
+              suggestion: `数値、文字列、または定義済みの変数を使用してください。`,
+              code: line
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // Variable assignment
+    const assign = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?);?$/);
+    if (assign) {
+      const [, varName, expr] = assign;
+      if (!declaredVars.has(varName)) {
+        errors.push({
+          line: lineNum,
+          message: `未定義の変数 '${varName}' に代入しようとしています`,
+          suggestion: `先に '${varName}' を宣言してください: let ${varName} = 初期値;`,
+          code: line
+        });
+      } else {
+        // Check for undefined variables in expression
+        const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+        const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+        if (undefinedVars.length > 0) {
+          const undefinedList = [...new Set(undefinedVars)].join(", ");
+          errors.push({
+            line: lineNum,
+            message: `未定義の変数を使用しています: ${undefinedList}`,
+            suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
+            code: line
+          });
+        } else {
+          try {
+            const value = evaluateExpression(expr, env);
+            env[varName] = value;
+            trace.push({ line: lineNum, action: `代入`, detail: `${varName} = ${value}` });
+          } catch (e) {
+            errors.push({
+              line: lineNum,
+              message: `式の評価に失敗しました: ${expr}`,
+              suggestion: `変数や演算子の綴りを確認してください。`,
+              code: line
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // console.log
+    const log = line.match(/^console\.log\s*\(\s*(.+?)\s*\);?$/);
+    if (log) {
+      const [, expr] = log;
+      // Check for undefined variables
+      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+      if (undefinedVars.length > 0) {
+        const undefinedList = [...new Set(undefinedVars)].join(", ");
+        errors.push({
+          line: lineNum,
+          message: `未定義の変数を使用しています: ${undefinedList}`,
+          suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
+          code: line
+        });
+      } else {
+        try {
+          const value = evaluateExpression(expr, env);
+          trace.push({ line: lineNum, action: `出力`, detail: String(value) });
+        } catch (e) {
+          errors.push({
+            line: lineNum,
+            message: `出力式の評価に失敗しました: ${expr}`,
+            suggestion: `定義済みの変数を使用しているか確認してください。`,
+            code: line
+          });
+        }
+      }
+      continue;
+    }
+
+    // return statement
+    const ret = line.match(/^return\s+(.+?);?$/);
+    if (ret) {
+      const [, expr] = ret;
+      // Check for undefined variables
+      const usedVars = expr.match(/[A-Za-z_][A-Za-z0-9_]*/g) || [];
+      const undefinedVars = usedVars.filter(v => !declaredVars.has(v) && isNaN(v));
+      if (undefinedVars.length > 0) {
+        const undefinedList = [...new Set(undefinedVars)].join(", ");
+        errors.push({
+          line: lineNum,
+          message: `未定義の変数を使用しています: ${undefinedList}`,
+          suggestion: `先に以下を宣言してください: let ${undefinedVars[0]} = 初期値;`,
+          code: line
+        });
+      } else {
+        try {
+          const value = evaluateExpression(expr, env);
+          trace.push({ line: lineNum, action: `return`, detail: String(value) });
+        } catch (e) {
+          errors.push({
+            line: lineNum,
+            message: `return式の評価に失敗しました: ${expr}`,
+            suggestion: `式が正しく記述されているか確認してください。`,
+            code: line
+          });
+        }
+      }
+      continue;
+    }
+
+    // Unknown statement
+    if (line) {
+      errors.push({
+        line: lineNum,
+        message: `認識できない文です`,
+        suggestion: `変数宣言 (let/const/var)、代入、console.log、return のいずれかを使用してください。`,
+        code: line
+      });
+    }
+  }
+
+  if (errors.length > 0) {
+    return { trace, errors, output: "" };
+  }
+
+  return { trace, errors: [], output: trace.filter((entry) => entry.action === "出力").map((entry) => entry.detail).join("\n") };
+}
+
+function DebugPage({ title, subtitle, source, setSource, result, error, onRun, placeholder, exampleCode, exampleLabel, languageLabel }) {
   return (
-    <div className="ws-app">
-      <style>{`
-        .ws-app {
-          --bg: #101312;
-          --panel: #171b18;
-          --border: #2a322d;
-          --text: #eef2ef;
-          --dim: #8b978f;
-          --space: #6ee7b7;
-          --tab: #7dd3fc;
-          --nl: #c4b5fd;
-          --warn: #fbbf24;
-          --danger: #f87171;
-          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-          background: var(--bg);
-          color: var(--text);
-          padding: 24px;
-          border-radius: 12px;
-          line-height: 1.6;
-        }
-        .ws-app * { box-sizing: border-box; }
-        .ws-header { margin-bottom: 20px; }
-        .ws-title { font-size: 20px; font-weight: 500; margin: 0 0 4px; letter-spacing: 0.02em; }
-        .ws-sub { color: var(--dim); font-size: 13px; margin: 0; }
-        .ws-row { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
-        .ws-col { flex: 1 1 320px; min-width: 280px; }
-        .ws-panel {
-          background: var(--panel);
-          border: 1px solid var(--border);
-          border-radius: 8px;
-          padding: 14px;
-        }
-        .ws-panel h3 {
-          font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
-          color: var(--dim); margin: 0 0 10px; font-weight: 500;
-        }
-        textarea.ws-input {
-          width: 100%; min-height: 140px; resize: vertical;
-          background: #0b0d0c; color: var(--text);
-          border: 1px solid var(--border); border-radius: 6px;
-          padding: 10px; font-family: inherit; font-size: 13px;
-          tab-size: 2;
-        }
-        .ws-preview {
-          min-height: 140px; max-height: 220px; overflow: auto;
-          background: #0b0d0c; border: 1px solid var(--border); border-radius: 6px;
-          padding: 10px; font-size: 13px; white-space: pre-wrap; word-break: break-all;
-        }
-        .mark { display: inline-block; }
-        .mark-space { color: var(--space); }
-        .mark-tab { color: var(--tab); }
-        .mark-nl { color: var(--nl); }
-        .mark-ignored { color: var(--dim); opacity: 0.55; }
-        .ws-counts { display: flex; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--dim); }
-        .ws-counts span b { color: var(--text); }
-        .ws-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-        button.ws-btn {
-          background: #1c2320; color: var(--text); border: 1px solid var(--border);
-          border-radius: 6px; padding: 8px 14px; font-family: inherit; font-size: 13px;
-          cursor: pointer; transition: border-color 0.15s ease;
-        }
-        button.ws-btn:hover { border-color: var(--space); }
-        button.ws-btn.primary { background: var(--space); color: #06231a; border-color: var(--space); font-weight: 500; }
-        button.ws-btn.primary:hover { opacity: 0.9; }
-        table.ws-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-        table.ws-table th { text-align: left; color: var(--dim); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid var(--border); }
-        table.ws-table td { padding: 4px 8px; border-bottom: 1px solid rgba(255,255,255,0.04); white-space: nowrap; }
-        table.ws-table tr:hover td { background: rgba(255,255,255,0.03); }
-        .op-tag { color: var(--space); font-weight: 500; }
-        .ws-output-box {
-          background: #0b0d0c; border: 1px solid var(--border); border-radius: 6px;
-          padding: 12px; font-size: 14px; white-space: pre-wrap; word-break: break-word; min-height: 60px;
-        }
-        .typo {
-          color: var(--warn); text-decoration: underline wavy var(--warn);
-          text-underline-offset: 3px; cursor: help;
-        }
-        .ws-error {
-          background: rgba(248,113,113,0.1); border: 1px solid var(--danger);
-          color: var(--danger); border-radius: 6px; padding: 10px 12px; font-size: 13px;
-        }
-        .ws-note {
-          color: var(--warn); font-size: 12px; margin-top: 6px;
-        }
-        .ws-instr-scroll { max-height: 280px; overflow: auto; }
-        .ws-reference {
-          margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
-        }
-        .ws-reference h4 {
-          margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
-          color: var(--dim); font-weight: 500;
-        }
-        .ws-reference-list {
-          display: flex; flex-wrap: wrap; gap: 10px;
-        }
-        .ws-reference-item {
-          display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 12.5px;
-          min-width: 220px;
-          flex: 1 1 220px;
-          max-width: 100%;
-        }
-        .ws-reference-item .op-tag { color: var(--tab); }
-      `}</style>
+    <div className="ws-row">
+      <div className="ws-col">
+        <div className="ws-panel">
+          <h3>{languageLabel}コード</h3>
+          <textarea
+            className="ws-input"
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+            spellCheck={false}
+            placeholder={placeholder}
+          />
+          <div className="ws-buttons">
+            <button className="ws-btn primary" onClick={onRun}>コンパイル</button>
+            <button className="ws-btn" onClick={() => setSource(exampleCode)}>サンプルを読み込む</button>
+          </div>
+        </div>
+      </div>
 
+      <div className="ws-col">
+        <div className="ws-panel">
+          <h3>{title}</h3>
+          <p className="ws-sub" style={{ marginBottom: 10 }}>{subtitle}</p>
+          {error ? (
+            <div className="ws-error">{error}</div>
+          ) : result ? (
+            <>
+              {result.errors && result.errors.length > 0 ? (
+                <div style={{ marginBottom: 12 }}>
+                  {result.errors.map((err, idx) => (
+                    <div key={idx} className="ws-error" style={{ marginBottom: 8, paddingLeft: 12, borderLeft: "3px solid var(--danger)" }}>
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                        {err.line > 0 ? `行 ${err.line}` : "コンパイルエラー"}
+                      </div>
+                      <div style={{ marginBottom: 4, fontSize: 13 }}>{err.message}</div>
+                      {err.code && <div style={{ fontSize: 12, color: "var(--warn)", fontFamily: "monospace", marginBottom: 4, padding: "4px 8px", background: "rgba(251,191,36,0.1)", borderRadius: 4 }}>{err.code}</div>}
+                      <div style={{ fontSize: 12, color: "var(--space)" }}>💡 {err.suggestion}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div className="ws-output-box" style={{ marginBottom: 12 }}>
+                    {result.output ? result.output : <span style={{ color: "var(--dim)" }}>(出力なし)</span>}
+                  </div>
+                  {result.trace && result.trace.length > 0 && (
+                    <div className="ws-reference">
+                      <h4>実行トレース</h4>
+                      <div className="ws-reference-list" style={{ flexDirection: "column", gap: 4 }}>
+                        {result.trace.map((entry, idx) => (
+                          <div key={idx} style={{ fontSize: 12, padding: 6, background: "rgba(110,231,183,0.05)", borderRadius: 4, borderLeft: "2px solid var(--space)" }}>
+                            <span className="op-tag" style={{ marginRight: 8 }}>行{entry.line}</span>
+                            <span style={{ marginRight: 12 }}>{entry.action}</span>
+                            <span style={{ color: "var(--tab)" }}>{entry.detail}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          ) : (
+            <div className="ws-output-box" style={{ color: "var(--dim)" }}>コンパイルボタンを押すと、構文チェックと実行結果がここに表示されます。</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WhitespacePage({ source, setSource, result, error, charCounts, handleTextareaKeyDown, handleTranslate, exampleOk, exampleBug }) {
+  return (
+    <>
       <div className="ws-header">
         <p className="ws-title">Whitespace translator</p>
         <p className="ws-sub">見えない空白・タブ・改行を、読める命令列と実際の出力に変換します</p>
@@ -553,8 +925,8 @@ export default function WhitespaceTranslator() {
             </div>
             <div className="ws-buttons">
               <button className="ws-btn primary" onClick={handleTranslate}>翻訳する</button>
-              <button className="ws-btn" onClick={() => setSource(EXAMPLE_OK)}>正常な例を読み込む</button>
-              <button className="ws-btn" onClick={() => setSource(EXAMPLE_BUG)}>タイポ入りの例を読み込む</button>
+              <button className="ws-btn" onClick={() => setSource(exampleOk)}>正常な例を読み込む</button>
+              <button className="ws-btn" onClick={() => setSource(exampleBug)}>タイポ入りの例を読み込む</button>
             </div>
           </div>
         </div>
@@ -620,7 +992,6 @@ export default function WhitespaceTranslator() {
                 {result.notes.map((n, i) => (
                   <p className="ws-note" key={i}>{n}</p>
                 ))}
-
               </div>
             </div>
           </div>
@@ -676,6 +1047,232 @@ export default function WhitespaceTranslator() {
             </div>
           </div>
         </>
+      )}
+    </>
+  );
+}
+
+export default function WhitespaceTranslator() {
+  const [activePage, setActivePage] = useState("whitespace");
+  const [source, setSource] = useState(EXAMPLE_OK);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [cSource, setCSource] = useState("int main() {\n  int x = 1;\n  x = x + 1;\n  printf(\"%d\", x);\n  return 0;\n}");
+  const [cResult, setCResult] = useState(null);
+  const [cError, setCError] = useState(null);
+  const [jsSource, setJsSource] = useState("let x = 1;\nx = x + 1;\nconsole.log(x);");
+  const [jsResult, setJsResult] = useState(null);
+  const [jsError, setJsError] = useState(null);
+
+  const charCounts = useMemo(() => {
+    let s = 0, t = 0, n = 0;
+    for (const ch of source) { if (ch === " ") s++; else if (ch === "\t") t++; else if (ch === "\n") n++; }
+    return { s, t, n };
+  }, [source]);
+
+  const handleTextareaKeyDown = useCallback((e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const el = e.target;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const next = source.slice(0, start) + "\t" + source.slice(end);
+      setSource(next);
+      // restore cursor position right after the inserted tab, on next tick
+      requestAnimationFrame(() => {
+        el.selectionStart = el.selectionEnd = start + 1;
+      });
+    }
+  }, [source]);
+
+  const handleTranslate = useCallback(() => {
+    setError(null);
+    setResult(null);
+    try {
+      const instructions = parseWhitespace(source);
+      const { output, notes } = simulate(instructions);
+      setResult({ instructions, output, notes });
+    } catch (e) {
+      setError(e.message || "解析中に不明なエラーが発生しました");
+    }
+  }, [source]);
+
+  const handleRunC = useCallback(() => {
+    setCError(null);
+    setCResult(null);
+    try {
+      setCResult(compileC(cSource));
+    } catch (e) {
+      setCError(e.message || "C コンパイル中に不明なエラーが発生しました");
+    }
+  }, [cSource]);
+
+  const handleRunJS = useCallback(() => {
+    setJsError(null);
+    setJsResult(null);
+    try {
+      setJsResult(compileJS(jsSource));
+    } catch (e) {
+      setJsError(e.message || "JavaScript コンパイル中に不明なエラーが発生しました");
+    }
+  }, [jsSource]);
+
+  return (
+    <div className="ws-app">
+      <style>{`
+        .ws-app {
+          --bg: #101312;
+          --panel: #171b18;
+          --border: #2a322d;
+          --text: #eef2ef;
+          --dim: #8b978f;
+          --space: #6ee7b7;
+          --tab: #7dd3fc;
+          --nl: #c4b5fd;
+          --warn: #fbbf24;
+          --danger: #f87171;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          background: var(--bg);
+          color: var(--text);
+          padding: 24px;
+          border-radius: 12px;
+          line-height: 1.6;
+        }
+        .ws-app * { box-sizing: border-box; }
+        .ws-header { margin-bottom: 20px; }
+        .ws-title { font-size: 20px; font-weight: 500; margin: 0 0 4px; letter-spacing: 0.02em; }
+        .ws-sub { color: var(--dim); font-size: 13px; margin: 0; }
+        .ws-row { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+        .ws-col { flex: 1 1 320px; min-width: 280px; }
+        .ws-panel {
+          background: var(--panel);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          padding: 14px;
+        }
+        .ws-panel h3 {
+          font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
+          color: var(--dim); margin: 0 0 10px; font-weight: 500;
+        }
+        textarea.ws-input {
+          width: 100%; min-height: 140px; resize: vertical;
+          background: #0b0d0c; color: var(--text);
+          border: 1px solid var(--border); border-radius: 6px;
+          padding: 10px; font-family: inherit; font-size: 13px;
+          tab-size: 2;
+        }
+        .ws-preview {
+          min-height: 140px; max-height: 220px; overflow: auto;
+          background: #0b0d0c; border: 1px solid var(--border); border-radius: 6px;
+          padding: 10px; font-size: 13px; white-space: pre-wrap; word-break: break-all;
+        }
+        .mark { display: inline-block; }
+        .mark-space { color: var(--space); }
+        .mark-tab { color: var(--tab); }
+        .mark-nl { color: var(--nl); }
+        .mark-ignored { color: var(--dim); opacity: 0.55; }
+        .ws-counts { display: flex; gap: 14px; margin-top: 8px; font-size: 12px; color: var(--dim); }
+        .ws-counts span b { color: var(--text); }
+        .ws-buttons { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+        .ws-nav { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+        button.ws-btn {
+          background: #1c2320; color: var(--text); border: 1px solid var(--border);
+          border-radius: 6px; padding: 8px 14px; font-family: inherit; font-size: 13px;
+          cursor: pointer; transition: border-color 0.15s ease;
+        }
+        button.ws-nav-btn {
+          background: #1c2320; color: var(--text); border: 1px solid var(--border);
+          border-radius: 999px; padding: 7px 12px; font-family: inherit; font-size: 12px;
+          cursor: pointer;
+        }
+        button.ws-nav-btn.active { background: var(--space); color: #06231a; border-color: var(--space); font-weight: 600; }
+        button.ws-btn:hover { border-color: var(--space); }
+        button.ws-btn.primary { background: var(--space); color: #06231a; border-color: var(--space); font-weight: 500; }
+        button.ws-btn.primary:hover { opacity: 0.9; }
+        table.ws-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+        table.ws-table th { text-align: left; color: var(--dim); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+        table.ws-table td { padding: 4px 8px; border-bottom: 1px solid rgba(255,255,255,0.04); white-space: nowrap; }
+        table.ws-table tr:hover td { background: rgba(255,255,255,0.03); }
+        .op-tag { color: var(--space); font-weight: 500; }
+        .ws-output-box {
+          background: #0b0d0c; border: 1px solid var(--border); border-radius: 6px;
+          padding: 12px; font-size: 14px; white-space: pre-wrap; word-break: break-word; min-height: 60px;
+        }
+        .typo {
+          color: var(--warn); text-decoration: underline wavy var(--warn);
+          text-underline-offset: 3px; cursor: help;
+        }
+        .ws-error {
+          background: rgba(248,113,113,0.1); border: 1px solid var(--danger);
+          color: var(--danger); border-radius: 6px; padding: 10px 12px; font-size: 13px;
+        }
+        .ws-note {
+          color: var(--warn); font-size: 12px; margin-top: 6px;
+        }
+        .ws-instr-scroll { max-height: 280px; overflow: auto; }
+        .ws-reference {
+          margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+        }
+        .ws-reference h4 {
+          margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em;
+          color: var(--dim); font-weight: 500;
+        }
+        .ws-reference-list {
+          display: flex; flex-wrap: wrap; gap: 10px;
+        }
+        .ws-reference-item {
+          display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 12.5px;
+          min-width: 220px;
+          flex: 1 1 220px;
+          max-width: 100%;
+        }
+        .ws-reference-item .op-tag { color: var(--tab); }
+      `}</style>
+
+      <div className="ws-nav">
+        <button className={`ws-nav-btn ${activePage === "whitespace" ? "active" : ""}`} onClick={() => setActivePage("whitespace")}>Whitespace</button>
+        <button className={`ws-nav-btn ${activePage === "c" ? "active" : ""}`} onClick={() => setActivePage("c")}>C デバッグ</button>
+        <button className={`ws-nav-btn ${activePage === "js" ? "active" : ""}`} onClick={() => setActivePage("js")}>JS デバッグ</button>
+      </div>
+
+      {activePage === "whitespace" ? (
+        <WhitespacePage
+          source={source}
+          setSource={setSource}
+          result={result}
+          error={error}
+          charCounts={charCounts}
+          handleTextareaKeyDown={handleTextareaKeyDown}
+          handleTranslate={handleTranslate}
+          exampleOk={EXAMPLE_OK}
+          exampleBug={EXAMPLE_BUG}
+        />
+      ) : activePage === "c" ? (
+        <DebugPage
+          title="C言語コンパイラ"
+          subtitle="変数宣言・代入・printf に対応した簡易的な C コンパイラです。構文エラーはここで表示されます。"
+          source={cSource}
+          setSource={setCSource}
+          result={cResult}
+          error={cError}
+          onRun={handleRunC}
+          placeholder={'例: int x = 1; x = x + 1; printf("%d", x);'}
+          exampleCode={"int main() {\n  int x = 1;\n  x = x + 1;\n  printf(\"%d\", x);\n  return 0;\n}"}
+          languageLabel="C"
+        />
+      ) : (
+        <DebugPage
+          title="JavaScriptコンパイラ"
+          subtitle="変数宣言・代入・console.log に対応した簡易的な JavaScript コンパイラです。構文エラーはここで表示されます。"
+          source={jsSource}
+          setSource={setJsSource}
+          result={jsResult}
+          error={jsError}
+          onRun={handleRunJS}
+          placeholder="例: let x = 1; x = x + 1; console.log(x);"
+          exampleCode={"let x = 1;\nx = x + 1;\nconsole.log(x);"}
+          languageLabel="JavaScript"
+        />
       )}
     </div>
   );
